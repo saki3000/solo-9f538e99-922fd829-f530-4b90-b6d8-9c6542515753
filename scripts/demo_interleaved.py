@@ -9,11 +9,16 @@
        手动重试后换版成功。
 场景C 正文没变不重建：只改 features.txt 时 sub-single 进程不动；
        用相同文本再发版 -> 任何组都不重建。目录挂载组全程 pid 不变读新值。
+场景D 交错读取：dir 组请求读完第一个键后暂停，期间发版成功、新请求读到整份
+       新版；暂停请求恢复后仍返回整份旧版（版号与正文同版）。
+场景E 发版写入失败：改两个键、第二个键注入失败 -> 500，配置与版号保持上次
+       成功发布的值，不触发 subPath 换版、不改动进行中的换版目标。
 """
 import argparse
 import asyncio
 import json
 import sys
+import threading
 
 import httpx
 
@@ -181,6 +186,83 @@ async def scenario_c(c: httpx.AsyncClient, base: str) -> None:
     check(bad.status_code == 400, "不允许新增键（只允许改现有键）")
 
 
+async def scenario_d(c: httpx.AsyncClient, base: str) -> None:
+    print("\n=== 场景D：暂停读取请求与发版交错（一次请求只看到一版）===")
+    before = await cm(c, base)
+    ver = before["version"]
+    old_keys = before["keys"]
+    new_greeting = f"hello v{ver + 1}"
+    new_features = f"feature=on v{ver + 1}"
+
+    paused = {}
+
+    def _paused_call():
+        with httpx.Client(timeout=60) as sync:
+            paused["resp"] = sync.post(
+                f"{base}/groups/dir-main/call",
+                json={"pause_after_first_key_seconds": 6}).json()
+
+    t = threading.Thread(target=_paused_call)
+    t.start()
+    await asyncio.sleep(1.0)  # 等暂停请求读完第一个键
+    pub = (await c.post(f"{base}/configmap/publish", json={
+        "changes": {"greeting.txt": new_greeting, "features.txt": new_features},
+    })).json()
+    check(pub["version"] == ver + 1, f"暂停期间发版成功 v{pub['version']}")
+    fresh = await call(c, base, "dir-main")
+    check(fresh["source_version"] == ver + 1
+          and fresh["values_read_by_process"] == {"greeting.txt": new_greeting,
+                                                  "features.txt": new_features},
+          "同一目录进程的新请求读到整份新版")
+    await asyncio.get_event_loop().run_in_executor(None, t.join)
+    resp = paused["resp"]
+    check(resp["source_version"] == ver and resp["values_read_by_process"] == old_keys,
+          "暂停请求恢复后仍返回整份旧版（版号与正文同版）")
+    got = await c.get(f"{base}/configmap")
+    body = got.json()
+    check(body["version"] == ver + 1
+          and body["keys"] == {"greeting.txt": new_greeting, "features.txt": new_features},
+          "/configmap 的版号与正文属于同一版")
+    # 再发一版，验证“目录组在读的请求”与最新版交错时仍自洽
+    newer = (await c.post(f"{base}/configmap/publish", json={
+        "changes": {"greeting.txt": f"hello v{ver + 2}",
+                    "features.txt": f"feature=on v{ver + 2}"},
+    })).json()
+    check(newer["version"] == ver + 2, f"再发 v{newer['version']}")
+    await wait_ready(c, base, timeout=40)
+
+
+async def scenario_e(c: httpx.AsyncClient, base: str) -> None:
+    print("\n=== 场景E：发版写第二个键失败 -> 整批回滚，不换版 ===")
+    before_cm = await cm(c, base)
+    before_groups = (await groups(c, base))["groups"]
+    before_ids = {n: {m["id"] for m in live_members(v)}
+                  for n, v in before_groups.items()}
+    ver = before_cm["version"]
+    r = await c.post(f"{base}/configmap/publish", json={
+        "changes": {"greeting.txt": f"hello FAIL v{ver + 1}",
+                    "features.txt": f"feature=FAIL v{ver + 1}"},
+        "fail_on_second_key": True,
+    })
+    check(r.status_code >= 500, f"写第二个键失败 -> 错误状态 {r.status_code}")
+    after_cm = await cm(c, base)
+    check(after_cm["version"] == ver and after_cm["keys"] == before_cm["keys"],
+          "失败后配置与版号照旧（未留下半份新配置）")
+    after_groups = (await groups(c, base))["groups"]
+    check(all(after_groups[n]["status"] == "current" for n in after_groups),
+          "失败批次未触发 subPath 换版")
+    check(all({m["id"] for m in live_members(after_groups[n])} == before_ids[n]
+              for n in before_ids), "所有进程 id 未变（未换版）")
+    ro = (await c.get(f"{base}/rollouts")).json()
+    check(all(v["last_rollout"] is None or v["last_rollout"]["version"] <= ver
+              for v in ro.values()), "rollouts 未记录失败版本")
+    failures = (await c.get(f"{base}/configmap/failures")).json()["failures"]
+    check(any(f["version_still"] == ver for f in failures), "失败批次已记录且版号仍为旧版")
+    rd = await call(c, base, "dir-main")
+    check(rd["values_read_by_process"] == before_cm["keys"],
+          "目录挂载组读到的仍是上次成功发布的整份配置")
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
@@ -193,6 +275,8 @@ async def main() -> None:
         await scenario_a(c, args.base)
         await scenario_b(c, args.base)
         await scenario_c(c, args.base)
+        await scenario_d(c, args.base)
+        await scenario_e(c, args.base)
     print("\n==== 汇总 ====")
     if FAILURES:
         seen, uniq = set(), []

@@ -1,8 +1,11 @@
 """ConfigMap 发版演练控制器（FastAPI）。
 
 本地模拟的 K8s 语义：
-- 配置写在数据卷 DATA_DIR/configmap/ 下，每个键一个文件，发版 = 原子改写文件。
-- 目录挂载组 dir-main   ：进程挂整个目录，发版后【原进程】直接读到新文件，不重建。
+- 配置写在数据卷 DATA_DIR/configmap/ 下：每键一个文件，整个目录通过软链接
+  指向 configmap-versions/vN/。一次发版先把完整新版写进新版本目录，最后一步
+  os.replace 原子切换软链接；失败则什么都不切，配置/版号保持上次成功发布。
+- 目录挂载组 dir-main   ：进程挂 configmap 软链接，发版后【原进程】直接读到
+  新版本目录；单次请求先 open 目录 fd 再读所有键，多键必然同版。
 - subPath 组 sub-single ：挂 greeting.txt，1 台。文件正文变了才重建（换新进程）。
 - subPath 组 sub-pair   ：挂 features.txt，2 台。同上。
 
@@ -13,6 +16,7 @@
   单副本组只能用那个额外名额起候选，名额被占时排队等待。
 - 候选启动失败：释放名额，旧进程继续服务，可自动/手动重试。
 - 只有当组内所有副本的【实读值】都等于新版文本时才上报完成。
+- 发版失败（含注入的写键失败）整批回滚：不换版、不动正在进行的换版目标。
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 import signal
 import subprocess
 import sys
@@ -40,11 +45,13 @@ APP_DIR = Path(__file__).resolve().parent
 SAMPLE_APP = APP_DIR / "sample_app.py"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(APP_DIR.parent / "data"))).resolve()
-CM_DIR = DATA_DIR / "configmap"          # “ConfigMap” 数据卷：每键一个文件
+CM_DIR = DATA_DIR / "configmap"          # “ConfigMap” 数据卷：每键一个文件（指向当前版的软链接）
+CM_VERSIONS_DIR = DATA_DIR / "configmap-versions"  # 每次成功发版一个完整且不可变的目录
 MOUNTS_DIR = DATA_DIR / "mounts"         # subPath 逐进程快照目录
 LOGS_DIR = DATA_DIR / "logs"             # 样例进程 stdout/stderr
 VERSION_FILE = DATA_DIR / "version.txt"
 PIDS_FILE = DATA_DIR / "pids.json"
+PUBLISH_TMP_DIR = DATA_DIR / ".publish"  # 发版暂存区（与 configmap 同盘，保证 rename 原子）
 
 PORT_BASE = int(os.environ.get("PORT_BASE", "9100"))
 PORT_SPAN = 200
@@ -120,6 +127,7 @@ class Group:
         # 换版目标（subpath 组）；None 表示当前没有在进行换版
         self.target_fp: str | None = None
         self.target_text: str | None = None
+        self.target_version: int | None = None
         self.chaos = {"delay": 0.0, "fail": False}   # 本次发版注入的演练参数
         self.retry_at: float | None = None
         self.attempts = 0
@@ -145,6 +153,7 @@ class Group:
             "ready": len(self.ready()),
             "status": self.status,
             "attempts": self.attempts,
+            "target_version": self.target_version,
             "members": [m.view() for m in self.members],
             "last_rollout": self.last_rollout,
         }
@@ -169,15 +178,19 @@ def total_alive() -> int:
 
 # ---------------------------------------------------------------- 配置卷
 
+FAILED_PUBLISHES: deque[dict] = deque(maxlen=50)
+
+
+def cm_path(key: str) -> Path:
+    return CM_DIR / key
+
+
 def read_key(key: str) -> str:
-    return (CM_DIR / key).read_text()
+    return cm_path(key).read_text()
 
 
-def atomic_write_key(key: str, text: str) -> None:
-    """模拟 ConfigMap 卷的原子更新：先写临时文件再 rename。"""
-    tmp = CM_DIR / f".{key}.tmp-{os.getpid()}"
-    tmp.write_text(text)
-    os.replace(tmp, CM_DIR / key)
+def version_dir(v: int) -> Path:
+    return CM_VERSIONS_DIR / f"v{v}"
 
 
 def load_version() -> int:
@@ -191,7 +204,180 @@ def save_version(v: int) -> None:
     VERSION_FILE.write_text(str(v))
 
 
+def _write_version_dir(dest: Path, v: int, data: dict[str, str]) -> None:
+    dest.mkdir(parents=True)
+    (dest / ".version").write_text(str(v))
+    for key, text in data.items():
+        (dest / key).write_text(text)
+
+
+def link_target(final: Path) -> str:
+    """软链接放在 DATA_DIR 下，目标用相对 DATA_DIR 的路径，卷整体可迁移。"""
+    return os.path.relpath(final, CM_DIR.parent)
+
+
+def read_file_at(dir_fd: int, name: str) -> str:
+    """相对已打开的目录 fd 读文件：路径解析不看软链接当前指向，钉住目录 inode。"""
+    fd = os.open(name, os.O_RDONLY, dir_fd=dir_fd)
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode()
+    finally:
+        os.close(fd)
+
+
+def read_snapshot(path: Path) -> dict[str, str]:
+    """从同一个目录 inode 读全部键（含 `.version`）。
+
+    先 open 目录拿到 fd，再相对 fd 读文件；即使期间 `configmap` 软链接被
+    原子切到新版本，本快照也只会落在旧目录 inode 上，键与版号必然同版。
+    """
+    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        names = sorted(n for n in os.listdir(dfd) if not n.startswith("."))
+        data = {name: read_file_at(dfd, name) for name in names}
+        try:
+            data["__version__"] = read_file_at(dfd, ".version")
+        except FileNotFoundError:
+            pass
+        return data
+    finally:
+        os.close(dfd)
+
+
+def current_config() -> dict[str, str]:
+    return {k: v for k, v in read_snapshot(CM_DIR).items() if k != "__version__"}
+
+
+def volume_version() -> int:
+    """当前软链接指向的版本；与正文同源，不依赖 version.txt。"""
+    raw = read_snapshot(CM_DIR).get("__version__")
+    try:
+        return int(raw) if raw is not None else VERSION
+    except ValueError:
+        return VERSION
+
+
+def recover_config_volume() -> None:
+    """启动时整理数据卷：保证 CM_DIR 是指向某个完整版本目录的软链接。
+
+    老格式（CM_DIR 是实体目录，每键一个文件）会被迁移成一个版本目录；
+    上次发版中途崩溃留下的软链接/暂存目录只可能指向完整版本，
+    因为软链接切换是最后一步且为原子 rename。
+    """
+    CM_VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    PUBLISH_TMP_DIR.mkdir(parents=True, exist_ok=True)
+    for stale in PUBLISH_TMP_DIR.iterdir():
+        if stale.is_dir():
+            shutil.rmtree(stale, ignore_errors=True)
+        else:
+            stale.unlink(missing_ok=True)
+
+    if CM_DIR.is_symlink():
+        target = CM_DIR.resolve()
+        if not target.is_dir():
+            raise RuntimeError(f"configmap 软链接指向不存在的版本目录: {target}")
+        # 只保留当前版，清理上次失败/崩溃留下的孤儿目录，不碰当前版。
+        for entry in CM_VERSIONS_DIR.iterdir():
+            if entry.is_dir() and not entry.name.startswith(".") and entry.resolve() != target:
+                shutil.rmtree(entry, ignore_errors=True)
+        return
+
+    # 老格式 / 首次启动：把实体目录内容固化成版本目录。
+    v = load_version()
+    if CM_DIR.is_dir():
+        data = current_config()
+        for key, text in SEED_KEYS.items():
+            data.setdefault(key, text)
+        tmp = CM_VERSIONS_DIR / f".init-{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        _write_version_dir(tmp, v, data)
+        final = version_dir(v)
+        if final.exists():
+            shutil.rmtree(tmp)
+        else:
+            os.replace(tmp, final)
+        # 把实体目录移走，换成软链接。两步之间若崩溃，下次启动按软链接缺失的
+        # legacy 目录继续收尾（内容仍完整留在该目录里）。
+        old = DATA_DIR / f".configmap-legacy"
+        shutil.rmtree(old, ignore_errors=True)
+        os.replace(CM_DIR, old)
+        os.symlink(link_target(final), CM_DIR)
+        shutil.rmtree(old, ignore_errors=True)
+    else:
+        legacy = DATA_DIR / ".configmap-legacy"
+        if legacy.is_dir():
+            # 上次迁移在“移走实体目录”后崩溃：内容已经是完整版本，补上软链接。
+            os.symlink(link_target(version_dir(v)), CM_DIR)
+            shutil.rmtree(legacy, ignore_errors=True)
+            return
+        tmp = CM_VERSIONS_DIR / f".init-{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        _write_version_dir(tmp, v, dict(SEED_KEYS))
+        final = version_dir(v)
+        if not final.exists():
+            os.replace(tmp, final)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+        os.symlink(link_target(final), CM_DIR)
+
+
 VERSION = load_version()
+
+
+def commit_version(new_version: int, data: dict[str, str], fail_on_second_key: bool) -> Path:
+    """把整份配置写入新版本目录，最后原子切换软链接。
+
+    任一步失败都抛异常；此时 `configmap` 软链接、`version.txt` 均未被改动，
+    读者看到的仍是最近一次成功发布的整份配置。失败暂存目录会被清理。
+    `fail_on_second_key` 用于演练“写第二个键失败”：第二个键不落盘，整批作废。
+    """
+    tmp = PUBLISH_TMP_DIR / f"v{new_version}-{os.getpid()}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        tmp.mkdir(parents=True)
+        (tmp / ".version").write_text(str(new_version))
+        keys = sorted(data)
+        for idx, key in enumerate(keys):
+            if fail_on_second_key and idx == 1:
+                raise OSError(
+                    f"注入写键失败（第 {idx + 1} 个键 {key} 写入失败，"
+                    f"前 {idx} 个键也整批作废）")
+            (tmp / key).write_text(data[key])
+        final = version_dir(new_version)
+        # 版本目录不可变；同名目录只可能是上次失败留下的孤儿，且当前未挂载。
+        if final.exists() and final.resolve() != CM_DIR.resolve():
+            shutil.rmtree(final, ignore_errors=True)
+        if not final.exists():
+            os.replace(tmp, final)
+        # 原子切换：读者要么看到完整旧版，要么看到完整新版。
+        new_link = DATA_DIR / f".configmap-link-{os.getpid()}"
+        new_link.unlink(missing_ok=True)
+        os.symlink(link_target(final), new_link)
+        os.replace(new_link, CM_DIR)
+        return final
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def record_publish_failure(exc: BaseException, changes: dict[str, str],
+                           fail_on_second_key: bool) -> dict:
+    info = {
+        "ts": now_iso(),
+        "version_still": VERSION,
+        "changes": sorted(changes),
+        "injected_failure": fail_on_second_key,
+        "error": repr(exc),
+    }
+    FAILED_PUBLISHES.append(info)
+    event(f"发版失败（回滚保持 v{VERSION}）：{exc!r}")
+    return info
 
 # ---------------------------------------------------------------- 进程管理
 
@@ -235,6 +421,10 @@ def spawn_member(g: Group) -> Member:
         snap = MOUNTS_DIR / mid
         snap.mkdir(parents=True, exist_ok=True)
         (snap / g.key).write_text(text)
+        try:
+            (snap / ".version").write_text(str(VERSION))
+        except OSError:
+            pass
         env["KEY"] = g.key
         env["MOUNT_FILE"] = str(snap / g.key)
         fingerprint = fp_of(text)
@@ -301,17 +491,19 @@ async def verify_group(g: Group) -> bool:
 def complete_rollout(g: Group) -> None:
     g.status = "current"
     g.last_rollout = {
-        "version": VERSION,
+        "version": g.target_version if g.target_version is not None else VERSION,
         "finished_at": now_iso(),
         "attempts": g.attempts + 1,
         "result": "complete（所有副本实读值均符合新版）",
     }
     g.target_fp = None
     g.target_text = None
+    g.target_version = None
     g.chaos = {"delay": 0.0, "fail": False}
     g.retry_at = None
     g.attempts = 0
-    event(f"[{g.name}] 换版完成：{len(g.ready())} 个副本实读值均符合 v{VERSION}")
+    event(f"[{g.name}] 换版完成：{len(g.ready())} 个副本实读值均符合 "
+          f"v{g.last_rollout['version']}")
 
 
 async def engine_step() -> None:
@@ -425,12 +617,18 @@ async def engine_loop() -> None:
 # ---------------------------------------------------------------- 启动 / 关停
 
 def seed_and_cleanup() -> None:
-    CM_DIR.mkdir(parents=True, exist_ok=True)
+    global VERSION
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     MOUNTS_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    for key, text in SEED_KEYS.items():
-        if not (CM_DIR / key).exists():
-            atomic_write_key(key, text)
+    # 整理/迁移配置卷：确保 configmap 是完整版本目录的软链接
+    recover_config_volume()
+    # 卷内版本号是权威值（软链接切换成功即代表该版已提交）；若上次在
+    # “切换软链接”与“写 version.txt”之间崩溃，以卷为准回填。
+    volume_v = volume_version()
+    if volume_v != VERSION:
+        VERSION = volume_v
+        save_version(VERSION)
     # 清理上次运行残留的样例进程与快照
     for mid, pid in read_pids().items():
         try:
@@ -441,7 +639,10 @@ def seed_and_cleanup() -> None:
     for child in MOUNTS_DIR.iterdir():
         if child.is_dir():
             for f in child.iterdir():
-                f.unlink()
+                if f.is_dir():
+                    shutil.rmtree(f, ignore_errors=True)
+                else:
+                    f.unlink()
             child.rmdir()
 
 
@@ -495,33 +696,64 @@ class PublishRequest(BaseModel):
     changes: dict[str, str] = Field(..., description="要修改的现有键 -> 新文本（只允许改现有键）")
     delay_ready_seconds: float = Field(0, description="本次发版所有候选统一暂缓就绪的秒数")
     fail_start: bool = Field(False, description="让每个受影响组的首个候选启动失败（一次性）")
+    fail_on_second_key: bool = Field(
+        False,
+        description="演练注入：写到排序后第 2 个键时失败（整批不生效，不发版不换版）")
     group_options: dict[str, GroupOptions] = Field(default_factory=dict,
                                                    description="按组覆盖 delay/fail")
 
 
+class CallRequest(BaseModel):
+    pause_after_first_key_seconds: float = Field(
+        0, description="dir 组请求读完第一个键后暂停的秒数（演练交错读取）")
+
+
 @app.get("/configmap")
 def get_configmap():
-    return {"version": VERSION, "data_dir": str(CM_DIR),
-            "keys": {p.name: p.read_text() for p in sorted(CM_DIR.iterdir()) if p.is_file()}}
+    snap = read_snapshot(CM_DIR)
+    version = snap.pop("__version__", None)
+    return {
+        "version": int(version) if version is not None else volume_version(),
+        "data_dir": str(CM_DIR),
+        "volume_target": str(CM_DIR.resolve()),
+        "keys": snap,
+    }
 
 
 @app.post("/configmap/publish")
 async def publish(req: PublishRequest):
-    """发版：修改现有键的文本。目录挂载组不动；所挂键正文变了的 subPath 组开始换版。"""
+    """发版：整份配置写入新版本目录后原子切换，失败则完全回滚。
+
+    目录挂载组不动；所挂键正文变了的 subPath 组开始换版。
+    """
     global VERSION
     async with STATE_LOCK:
-        existing = {p.name for p in CM_DIR.iterdir() if p.is_file()}
+        existing = set(current_config())
         unknown = [k for k in req.changes if k not in existing or "/" in k or ".." in k]
         if unknown:
             raise HTTPException(400, f"只允许修改现有键，未知键: {unknown}")
-        changed = {k: v for k, v in req.changes.items() if read_key(k) != v}
+        current = current_config()
+        changed = {k: v for k, v in req.changes.items() if current.get(k) != v}
         if not changed:
             return {"version": VERSION, "changed": {}, "triggered": [],
                     "note": "文本没有实际变化，未触发任何重建"}
-        for k, v in changed.items():
-            atomic_write_key(k, v)
-        VERSION += 1
+
+        new_version = VERSION + 1
+        new_data = dict(current)
+        new_data.update(changed)
+        try:
+            commit_version(new_version, new_data, req.fail_on_second_key)
+        except Exception as exc:
+            info = record_publish_failure(exc, changed, req.fail_on_second_key)
+            raise HTTPException(500, {
+                "error": "发版失败，配置与版号保持上次成功发布的值",
+                "version": VERSION,
+                "changes_rejected": sorted(changed),
+                **info,
+            })
+        VERSION = new_version
         save_version(VERSION)
+
         triggered = []
         for g in GROUPS.values():
             if g.mode != "subpath" or g.key not in changed:
@@ -529,6 +761,7 @@ async def publish(req: PublishRequest):
             opt = req.group_options.get(g.name, GroupOptions())
             g.target_text = changed[g.key]
             g.target_fp = fp_of(g.target_text)
+            g.target_version = VERSION
             g.chaos = {
                 "delay": opt.delay_ready_seconds
                          if opt.delay_ready_seconds is not None else req.delay_ready_seconds,
@@ -561,8 +794,13 @@ async def get_groups():
 
 
 @app.post("/groups/{name}/call")
-async def call_group(name: str):
-    """向组内随机一个【就绪】进程发请求，返回实际接单进程和它读到的配置。"""
+async def call_group(name: str, req: CallRequest | None = None):
+    """向组内随机一个【就绪】进程发请求，返回实际接单进程和它读到的配置。
+
+    `pause_after_first_key_seconds` > 0 时，dir 组的目标进程会在读完第一个键后
+    暂停，便于演练“请求执行中发版”：暂停期间同一目录进程的新请求读到完整新版，
+    暂停的请求恢复后仍返回整份旧版。
+    """
     g = GROUPS.get(name)
     if not g:
         raise HTTPException(404, f"未知组 {name}（可选：{list(GROUPS)}）")
@@ -570,8 +808,13 @@ async def call_group(name: str):
     if not ready:
         raise HTTPException(503, f"组 {name} 当前没有就绪进程")
     m = random.choice(ready)
+    pause = (req.pause_after_first_key_seconds if req else 0) if g.mode == "dir" else 0
     try:
-        r = await HTTP.get(f"http://127.0.0.1:{m.port}/serve")
+        r = await HTTP.get(
+            f"http://127.0.0.1:{m.port}/serve",
+            params={"pause_after_first_key_seconds": pause},
+            timeout=max(1.5, pause + 5),
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"接单进程不可达: {exc!r}")
     data = r.json()
@@ -579,6 +822,8 @@ async def call_group(name: str):
         "group": name,
         "served_by": {"id": m.id, "pid": data["pid"], "port": m.port,
                       "fingerprint": (m.fingerprint or "")[:8] or None},
+        "source_version": data.get("source_version"),
+        "paused_after_first_key_seconds": pause,
         "values_read_by_process": data["values"],
         "matches_target": (g.target_text is None
                            or data["values"].get(g.key or "", None) == g.target_text
@@ -606,6 +851,12 @@ async def get_rollouts():
     async with STATE_LOCK:
         return {name: {"status": g.status, "attempts": g.attempts,
                        "last_rollout": g.last_rollout} for name, g in GROUPS.items()}
+
+
+@app.get("/configmap/failures")
+def get_publish_failures():
+    """最近失败的发版批次（失败即整批回滚，不触发换版）。"""
+    return {"version_now": VERSION, "failures": list(FAILED_PUBLISHES)}
 
 
 @app.get("/events")

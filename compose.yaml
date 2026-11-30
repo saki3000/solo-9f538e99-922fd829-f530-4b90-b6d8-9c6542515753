@@ -1,0 +1,16 @@
+services:
+  rollout-lab:
+    build: .
+    image: configmap-rollout-lab
+    ports:
+      - "8000:8000"      # 控制器 + Swagger /docs
+    environment:
+      DATA_DIR: /data
+      PORT_BASE: "9100"  # 样例进程端口段（容器内部回环，无需对外暴露）
+      DIR_REPLICAS: "1"
+    volumes:
+      - rollout-data:/data
+    restart: unless-stopped
+
+volumes:
+  rollout-data:
